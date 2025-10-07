@@ -85,10 +85,6 @@ internal protocol StateManagedNWConnectionChannel: StateManagedChannel where Act
 
     var nwParametersConfigurator: (@Sendable (NWParameters) -> Void)? { get }
 
-    /// Indicates whether this connection channel carries datagrams (UDP) rather than a byte stream (TCP/TLS).
-    /// Defaults to `false` and is overridden by datagram-specific channel implementations.
-    var isDatagramChannel: Bool { get }
-
     func setChannelSpecificOption0<Option: ChannelOption>(option: Option, value: Option.Value) throws
 
     func getChannelSpecificOption0<Option: ChannelOption>(option: Option) throws -> Option.Value
@@ -103,8 +99,6 @@ extension StateManagedNWConnectionChannel {
     public var _channelCore: ChannelCore {
         self
     }
-
-    internal var isDatagramChannel: Bool { false }
 
     /// The local address for this channel.
     public var localAddress: SocketAddress? {
@@ -457,7 +451,7 @@ extension StateManagedNWConnectionChannel {
         if let error = error {
             self.pipeline.fireErrorCaught(error)
             self.close0(error: error, mode: .all, promise: nil)
-        } else if isComplete && !self.isDatagramChannel {
+        } else if isComplete && (context?.isFinal ?? false) {
             // Only streams should translate `isComplete` into EOF. For datagrams, continue receiving.
             self.didReadEOF()
         }
