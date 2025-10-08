@@ -126,156 +126,109 @@ internal struct BackpressureManager {
     }
 }
 
-@available(OSX 10.14, iOS 12.0, tvOS 12.0, watchOS 6.0, *)
-internal final class NIOTSConnectionChannel: StateManagedNWConnectionChannel {
-    /// The `ByteBufferAllocator` for this `Channel`.
-    public let allocator = ByteBufferAllocator()
+@available(iOS 12.0, macOS 10.14, tvOS 12.0, watchOS 6.0, *)
+/// A TCP connection may be fully open or partially open. In the fully open state, both
+/// peers may send data. In the partially open states, only one of the two peers may send
+/// data.
+///
+/// We keep track of this to manage the half-closure state of the TCP connection.
+enum TCPSubstate: NWConnectionSubstate {
+    /// Both peers may send.
+    case open
 
-    /// An `EventLoopFuture` that will complete when this channel is finally closed.
-    public var closeFuture: EventLoopFuture<Void> {
-        self.closePromise.futureResult
+    /// This end of the connection has sent a FIN. We may only receive data.
+    case halfClosedLocal
+
+    /// The remote peer has sent a FIN. We may still send data, but cannot expect to
+    /// receive more.
+    case halfClosedRemote
+
+    /// The channel is "active", but there can be no forward momentum here. The only valid
+    /// thing to do in this state is drop the channel.
+    case closed
+
+    init() {
+        self = .open
     }
 
-    /// The parent `Channel` for this one, if any.
-    public let parent: Channel?
+    static func closeInput(state: inout ChannelState<TCPSubstate>) throws {
+        switch state {
+        case .active(.open):
+            state = .active(.halfClosedRemote)
+        case .active(.halfClosedLocal):
+            state = .active(.closed)
+        case .idle, .registered, .activating, .active(.halfClosedRemote), .active(.closed), .inactive:
+            throw NIOTSErrors.InvalidChannelStateTransition()
+        }
+    }
 
-    /// The `EventLoop` this `Channel` belongs to.
-    internal let tsEventLoop: NIOTSEventLoop
+    static func closeOutput(state: inout ChannelState<TCPSubstate>) throws {
+        switch state {
+        case .active(.open):
+            state = .active(.halfClosedLocal)
+        case .active(.halfClosedRemote):
+            state = .active(.closed)
+        case .active(.halfClosedLocal), .active(.closed):
+            // This is a special case for closing the output, as it's user-controlled. If they already
+            // closed it, we want to throw a special error to tell them.
+            throw ChannelError.outputClosed
+        case .idle, .registered, .activating, .inactive:
+            throw NIOTSErrors.InvalidChannelStateTransition()
+        }
+    }
+}
 
-    // This is really a constant (set in .init) but needs `self` to be constructed and therefore a `var`.
-    // *Do not change* as this needs to accessed from arbitrary threads.
-    private(set) var _pipeline: ChannelPipeline! = nil
+@available(iOS 12.0, macOS 10.14, tvOS 12.0, watchOS 6.0, *)
+internal final class NIOTSConnectionChannel: BaseConnectionChannel<TCPSubstate> {
 
-    internal let closePromise: EventLoopPromise<Void>
+    private let tlsOptions: NWProtocolTLS.Options?
 
-    /// The underlying `NWConnection` that this `Channel` wraps. This is only non-nil
-    /// after the initial connection attempt has been made.
-    internal var connection: NWConnection?
+    private let tcpOptions: NWProtocolTCP.Options
 
-    /// The minimum length of data to receive from this connection, until the content is complete.
-    internal var minimumIncompleteReceiveLength: Int
-
-    /// The maximum length of data to receive from this connection in a single completion.
-    internal var maximumReceiveLength: Int
-
-    /// The `DispatchQueue` that socket events for this connection will be dispatched onto.
-    internal let connectionQueue: DispatchQueue
-
-    /// An `EventLoopPromise` that will be succeeded or failed when a connection attempt succeeds or fails.
-    internal var connectPromise: EventLoopPromise<Void>?
-
-    internal let nwParametersConfigurator: (@Sendable (NWParameters) -> Void)?
-
-    internal var parameters: NWParameters {
+    override var parameters: NWParameters {
         let parameters = NWParameters(tls: self.tlsOptions, tcp: self.tcpOptions)
         self.nwParametersConfigurator?(parameters)
         return parameters
     }
 
-    /// The TCP options for this connection.
-    private var tcpOptions: NWProtocolTCP.Options
+    override var nwOptions: NWOptionsProtocol { tcpOptions }
 
-    internal var nwOptions: NWProtocolTCP.Options { self.tcpOptions }
-
-    /// The TLS options for this connection, if any.
-    private var tlsOptions: NWProtocolTLS.Options?
-
-    /// The state of this connection channel.
-    internal var state: ChannelState<ActiveSubstate> = .idle
-
-    /// The active state, used for safely reporting the channel state across threads.
-    internal let isActive0 = ManagedAtomic(false)
-
-    /// The kinds of channel activation this channel supports
-    internal let supportedActivationType: ActivationType = .connect
-
-    /// Whether a call to NWConnection.receive has been made, but the completion
-    /// handler has not yet been invoked.
-    internal var outstandingRead: Bool = false
-
-    /// The options for this channel.
-    internal var options = TransportServicesChannelOptions()
-
-    /// Any pending writes that have yet to be delivered to the network stack.
-    internal var pendingWrites = CircularBuffer<PendingWrite>(initialCapacity: 8)
-
-    /// An object to keep track of pending writes and manage our backpressure signaling.
-    internal var _backpressureManager = BackpressureManager()
-
-    /// The value of SO_REUSEADDR.
-    internal var reuseAddress = false
-
-    /// The value of SO_REUSEPORT.
-    internal var reusePort = false
-
-    /// The value of the allowLocalEndpointReuse option.
-    internal var allowLocalEndpointReuse = false
-
-    /// Whether to use peer-to-peer connectivity when connecting to Bonjour services.
-    internal var enablePeerToPeer = false
-
-    /// The default multipath service type.
-    internal var multipathServiceType = NWParameters.MultipathServiceType.disabled
-
-    /// The cache of the local and remote socket addresses. Must be accessed using _addressCacheLock.
-    internal var _addressCache = AddressCache(local: nil, remote: nil)
-
-    internal var addressCache: AddressCache {
-        get {
-            self._addressCacheLock.withLock {
-                self._addressCache
-            }
-        }
-        set {
-            return self._addressCacheLock.withLock {
-                self._addressCache = newValue
-            }
+    // MARK:- Implementations of state management for the channel.
+    /// Whether the inbound side of the connection is still open.
+    override var _inboundStreamOpen: Bool {
+        switch self.state {
+        case .active(.open), .active(.halfClosedLocal):
+            return true
+        case .idle, .registered, .activating, .active, .inactive:
+            return false
         }
     }
 
-    /// A lock that guards the _addressCache.
-    internal let _addressCacheLock = NIOLock()
-
-    /// The `NIOPooledRecvBufferAllocator` used to allocate buffers for incoming data
-    private var recvBufferPool: NIOPooledRecvBufferAllocator
-
-    /// A constant to hold the maximum amount of buffers that should be created by the `NIOPooledRecvBufferAllocator`
-    ///
-    /// Once we allow multiple messages per read on the channel, this should become a `maxMessagesPerRead` property
-    /// and a corresponding channel option that users can configure.
-    private let recvBufferPoolCapacity = 4
-
-    /// Create a `NIOTSConnectionChannel` on a given `NIOTSEventLoop`.
-    ///
-    /// Note that `NIOTSConnectionChannel` objects cannot be created on arbitrary loops types.
-    internal init(
+    init(
         eventLoop: NIOTSEventLoop,
-        parent: Channel? = nil,
+        parent: (any Channel)? = nil,
         qos: DispatchQoS? = nil,
         minimumIncompleteReceiveLength: Int = 1,
         maximumReceiveLength: Int = 8192,
         tcpOptions: NWProtocolTCP.Options,
         tlsOptions: NWProtocolTLS.Options?,
-        recvAllocator: RecvByteBufferAllocator = AdaptiveRecvByteBufferAllocator(),
+        recvAllocator: any RecvByteBufferAllocator = AdaptiveRecvByteBufferAllocator(),
         nwParametersConfigurator: (@Sendable (NWParameters) -> Void)?
     ) {
-        self.tsEventLoop = eventLoop
-        self.closePromise = eventLoop.makePromise()
-        self.parent = parent
-        self.minimumIncompleteReceiveLength = minimumIncompleteReceiveLength
-        self.maximumReceiveLength = maximumReceiveLength
-        self.connectionQueue = eventLoop.channelQueue(label: "nio.nioTransportServices.connectionchannel", qos: qos)
-        self.tcpOptions = tcpOptions
         self.tlsOptions = tlsOptions
-        self.recvBufferPool = .init(capacity: Int(self.recvBufferPoolCapacity), recvAllocator: recvAllocator)
-        self.nwParametersConfigurator = nwParametersConfigurator
-
-        // Must come last, as it requires self to be completely initialized.
-        self._pipeline = ChannelPipeline(channel: self)
+        self.tcpOptions = tcpOptions
+        super.init(
+            eventLoop: eventLoop,
+            parent: parent,
+            qos: qos,
+            minimumIncompleteReceiveLength: minimumIncompleteReceiveLength,
+            maximumReceiveLength: maximumReceiveLength,
+            recvAllocator: recvAllocator,
+            nwParametersConfigurator: nwParametersConfigurator
+        )
     }
 
-    /// Create a `NIOTSConnectionChannel` with an already-established `NWConnection`.
-    internal convenience init(
+    init(
         wrapping connection: NWConnection,
         on eventLoop: NIOTSEventLoop,
         parent: Channel? = nil,
@@ -287,252 +240,18 @@ internal final class NIOTSConnectionChannel: StateManagedNWConnectionChannel {
         recvAllocator: RecvByteBufferAllocator = AdaptiveRecvByteBufferAllocator(),
         nwParametersConfigurator: (@Sendable (NWParameters) -> Void)?
     ) {
-        self.init(
-            eventLoop: eventLoop,
+        self.tcpOptions = tcpOptions
+        self.tlsOptions = tlsOptions
+        super.init(
+            wrapping: connection,
+            on: eventLoop,
             parent: parent,
             qos: qos,
             minimumIncompleteReceiveLength: minimumIncompleteReceiveLength,
             maximumReceiveLength: maximumReceiveLength,
-            tcpOptions: tcpOptions,
-            tlsOptions: tlsOptions,
             recvAllocator: recvAllocator,
             nwParametersConfigurator: nwParametersConfigurator
         )
-        self.connection = connection
-    }
-}
-
-// MARK:- NIOTSConnectionChannel implementation of Channel
-@available(OSX 10.14, iOS 12.0, tvOS 12.0, watchOS 6.0, *)
-extension NIOTSConnectionChannel: Channel {
-    func getChannelSpecificOption0<Option>(option: Option) throws -> Option.Value where Option: ChannelOption {
-        if #available(macOS 14.0, iOS 17.0, watchOS 10.0, tvOS 17.0, *) {
-            switch option {
-            case is NIOTSChannelOptions.Types.NIOTSConnectionOption:
-                return self.connection as! Option.Value
-            default:
-                // Fallthrough to non-restricted options.
-                ()
-            }
-        }
-
-        switch option {
-        case is NIOTSChannelOptions.Types.NIOTSMultipathOption:
-            return self.multipathServiceType as! Option.Value
-        default:
-            fatalError("option \(type(of: option)).\(option) not supported")
-        }
-    }
-
-    func setChannelSpecificOption0<Option: ChannelOption>(option: Option, value: Option.Value) throws {
-        self.eventLoop.preconditionInEventLoop()
-
-        guard !self.closed else {
-            throw ChannelError.ioOnClosedChannel
-        }
-
-        switch option {
-        case is NIOTSChannelOptions.Types.NIOTSMultipathOption:
-            self.multipathServiceType = value as! NIOTSChannelOptions.Types.NIOTSMultipathOption.Value
-        default:
-            fatalError("option \(type(of: option)).\(option) not supported")
-        }
-    }
-}
-
-// MARK:- NIOTSConnectionChannel implementation of StateManagedChannel.
-@available(OSX 10.14, iOS 12.0, tvOS 12.0, watchOS 6.0, *)
-extension NIOTSConnectionChannel: StateManagedChannel {
-    typealias ActiveSubstate = TCPSubstate
-
-    /// A TCP connection may be fully open or partially open. In the fully open state, both
-    /// peers may send data. In the partially open states, only one of the two peers may send
-    /// data.
-    ///
-    /// We keep track of this to manage the half-closure state of the TCP connection.
-    enum TCPSubstate: NWConnectionSubstate {
-        /// Both peers may send.
-        case open
-
-        /// This end of the connection has sent a FIN. We may only receive data.
-        case halfClosedLocal
-
-        /// The remote peer has sent a FIN. We may still send data, but cannot expect to
-        /// receive more.
-        case halfClosedRemote
-
-        /// The channel is "active", but there can be no forward momentum here. The only valid
-        /// thing to do in this state is drop the channel.
-        case closed
-
-        init() {
-            self = .open
-        }
-
-        static func closeInput(state: inout ChannelState<NIOTSConnectionChannel.TCPSubstate>) throws {
-            switch state {
-            case .active(.open):
-                state = .active(.halfClosedRemote)
-            case .active(.halfClosedLocal):
-                state = .active(.closed)
-            case .idle, .registered, .activating, .active(.halfClosedRemote), .active(.closed), .inactive:
-                throw NIOTSErrors.InvalidChannelStateTransition()
-            }
-        }
-
-        static func closeOutput(state: inout ChannelState<NIOTSConnectionChannel.TCPSubstate>) throws {
-            switch state {
-            case .active(.open):
-                state = .active(.halfClosedLocal)
-            case .active(.halfClosedRemote):
-                state = .active(.closed)
-            case .active(.halfClosedLocal), .active(.closed):
-                // This is a special case for closing the output, as it's user-controlled. If they already
-                // closed it, we want to throw a special error to tell them.
-                throw ChannelError.outputClosed
-            case .idle, .registered, .activating, .inactive:
-                throw NIOTSErrors.InvalidChannelStateTransition()
-            }
-        }
-    }
-}
-
-// MARK:- Implementations of the callbacks passed to NWConnection.
-@available(OSX 10.14, iOS 12.0, tvOS 12.0, watchOS 6.0, *)
-extension NIOTSConnectionChannel {
-    /// Called by the underlying `NWConnection` when a network receive has completed.
-    ///
-    /// The state matrix here is large. If `content` is non-nil, some data was received: we need to send it down the pipeline
-    /// and call channelReadComplete. This may be nil, in which case we expect either `isComplete` to be `true` or `error`
-    /// to be non-nil. `isComplete` indicates half-closure on the read side of a connection. `error` is set if the receive
-    /// did not complete due to an error, though there may still be some data.
-    private func dataReceivedHandler(
-        content: Data?,
-        context: NWConnection.ContentContext?,
-        isComplete: Bool,
-        error: NWError?
-    ) {
-        precondition(self.outstandingRead)
-        self.outstandingRead = false
-
-        guard self.isActive else {
-            // If we're already not active, we aren't going to process any of this: it's likely the result of an extra
-            // read somewhere along the line.
-            return
-        }
-
-        // First things first, if there's data we need to deliver it.
-        if let content = content {
-            // It would be nice if we didn't have to do this copy, but I'm not sure how to avoid it with the current Data
-            // APIs.
-            let (buffer, bytesReceived) = self.recvBufferPool.buffer(allocator: allocator) { $0.writeBytes(content) }
-
-            self.recvBufferPool.record(actualReadBytes: bytesReceived)
-            self.pipeline.fireChannelRead(buffer)
-            self.pipeline.fireChannelReadComplete()
-
-        }
-
-        // Next, we want to check if there's an error. If there is, we're going to deliver it, and then close the connection with
-        // it. Otherwise, we're going to check if we read EOF, and if we did we'll close with that instead.
-        if let error = error {
-            self.pipeline.fireErrorCaught(error)
-            self.close0(error: error, mode: .all, promise: nil)
-        } else if isComplete {
-            self.didReadEOF()
-        }
-
-        // Last, issue a new read automatically if we need to.
-        self.readIfNeeded0()
-    }
-
-    /// Called by the underlying `NWConnection` when a better path for this connection is available.
-    ///
-    /// Notifies the channel pipeline of the new option.
-    private func betterPathHandler(available: Bool) {
-        if available {
-            self.pipeline.fireUserInboundEventTriggered(NIOTSNetworkEvents.BetterPathAvailable())
-        } else {
-            self.pipeline.fireUserInboundEventTriggered(NIOTSNetworkEvents.BetterPathUnavailable())
-        }
-    }
-
-    /// Called by the underlying `NWConnection` when a path becomes viable or non-viable
-    ///
-    /// Notifies the channel pipeline of the new viability.
-    private func viabilityUpdateHandler(_ isViable: Bool) {
-        self.pipeline.fireUserInboundEventTriggered(NIOTSNetworkEvents.ViabilityUpdate(isViable: isViable))
-    }
-
-    /// Called by the underlying `NWConnection` when this connection changes its network path.
-    ///
-    /// Notifies the channel pipeline of the new path.
-    private func pathChangedHandler(newPath path: NWPath) {
-        self.pipeline.fireUserInboundEventTriggered(NIOTSNetworkEvents.PathChanged(newPath: path))
-    }
-}
-
-// MARK:- Implementations of state management for the channel.
-@available(OSX 10.14, iOS 12.0, tvOS 12.0, watchOS 6.0, *)
-extension NIOTSConnectionChannel {
-    /// Whether the inbound side of the connection is still open.
-    internal var _inboundStreamOpen: Bool {
-        switch self.state {
-        case .active(.open), .active(.halfClosedLocal):
-            return true
-        case .idle, .registered, .activating, .active, .inactive:
-            return false
-        }
-    }
-
-    /// Drop all outstanding writes. Must only be called in the inactive
-    /// state.
-    private func dropOutstandingWrites(error: Error) {
-        while self.pendingWrites.count > 0 {
-            self.pendingWrites.removeFirst().promise?.fail(error)
-        }
-    }
-
-    /// Handle a read EOF.
-    ///
-    /// If the user has indicated they support half-closure, we will emit the standard half-closure
-    /// event. If they have not, we upgrade this to regular closure.
-    private func didReadEOF() {
-        if self.options.supportRemoteHalfClosure {
-            // This is a half-closure, but the connection is still valid.
-            do {
-                try ActiveSubstate.closeInput(state: &self.state)
-            } catch {
-                return self.close0(error: error, mode: .all, promise: nil)
-            }
-
-            self.pipeline.fireUserInboundEventTriggered(ChannelEvent.inputClosed)
-        } else {
-            self.close0(error: ChannelError.eof, mode: .all, promise: nil)
-        }
-    }
-}
-
-@available(OSX 10.14, iOS 12.0, tvOS 12.0, watchOS 6.0, *)
-extension NIOTSConnectionChannel {
-    internal struct SynchronousOptions: NIOSynchronousChannelOptions {
-        private let channel: NIOTSConnectionChannel
-
-        fileprivate init(channel: NIOTSConnectionChannel) {
-            self.channel = channel
-        }
-
-        public func setOption<Option: ChannelOption>(_ option: Option, value: Option.Value) throws {
-            try self.channel.setOption0(option: option, value: value)
-        }
-
-        public func getOption<Option: ChannelOption>(_ option: Option) throws -> Option.Value {
-            try self.channel.getOption0(option: option)
-        }
-    }
-
-    public var syncOptions: NIOSynchronousChannelOptions? {
-        SynchronousOptions(channel: self)
     }
 }
 

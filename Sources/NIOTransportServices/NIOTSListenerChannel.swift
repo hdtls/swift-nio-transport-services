@@ -22,7 +22,7 @@ import Network
 import Atomics
 
 @available(OSX 10.14, iOS 12.0, tvOS 12.0, watchOS 6.0, *)
-internal final class NIOTSListenerChannel: StateManagedListenerChannel<NIOTSConnectionChannel> {
+internal final class NIOTSListenerChannel: BaseListenerChannel<TCPSubstate> {
     /// The TCP options for this listener.
     private var tcpOptions: NWProtocolTCP.Options {
         get {
@@ -148,26 +148,6 @@ internal final class NIOTSListenerChannel: StateManagedListenerChannel<NIOTSConn
 
         self.pipeline.fireChannelRead(newChannel)
         self.pipeline.fireChannelReadComplete()
-    }
-
-    internal struct SynchronousOptions: NIOSynchronousChannelOptions {
-        private let channel: NIOTSListenerChannel
-
-        fileprivate init(channel: NIOTSListenerChannel) {
-            self.channel = channel
-        }
-
-        public func setOption<Option: ChannelOption>(_ option: Option, value: Option.Value) throws {
-            try self.channel.setOption0(option: option, value: value)
-        }
-
-        public func getOption<Option: ChannelOption>(_ option: Option) throws -> Option.Value {
-            try self.channel.getOption0(option: option)
-        }
-    }
-
-    public override var syncOptions: NIOSynchronousChannelOptions? {
-        SynchronousOptions(channel: self)
     }
 }
 
