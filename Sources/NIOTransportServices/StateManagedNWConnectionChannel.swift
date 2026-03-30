@@ -29,7 +29,8 @@ protocol NWConnectionSubstate: ActiveChannelSubstate {
     static func closeOutput(state: inout ChannelState<Self>) throws
 }
 
-internal typealias PendingWrite = (data: ByteBuffer, promise: EventLoopPromise<Void>?)
+@available(iOS 12.0, macOS 10.14, tvOS 12.0, watchOS 6.0, *)
+internal typealias PendingWrite = (data: ByteBuffer, contentContext: NWConnection.ContentContext?, promise: EventLoopPromise<Void>?)
 
 protocol NWOptionsProtocol {
     /// Apply a given channel `SocketOption` to this protocol options state.

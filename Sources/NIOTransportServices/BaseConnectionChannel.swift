@@ -413,11 +413,18 @@ class BaseConnectionChannel<ActiveSubstate: NWConnectionSubstate>: BaseChannel<A
         // My best guess at this time is that Data(contentsOf:) may mmap the file in question, which would let us
         // at least only block the network stack itself rather than our thread. I'm not certain though, especially
         // on Linux. Should investigate.
-        let data = self.unwrapData(data, as: ByteBuffer.self)
-        self.pendingWrites.append((data, promise))
+        let bb: ByteBuffer
+        if let data = self.tryUnwrapData(data, as: (ByteBuffer, NWConnection.ContentContext?).self) {
+            bb = data.0
+            self.pendingWrites.append((data.0, data.1, promise))
+        } else {
+            let data = self.unwrapData(data, as: ByteBuffer.self)
+            bb = data
+            self.pendingWrites.append((data, nil, promise))
+        }
 
         /// This may cause our writability state to change.
-        if self._backpressureManager.writabilityChanges(whenQueueingBytes: data.readableBytes) {
+        if self._backpressureManager.writabilityChanges(whenQueueingBytes: bb.readableBytes) {
             self.pipeline.fireChannelWritabilityChanged()
         }
     }
@@ -452,6 +459,7 @@ class BaseConnectionChannel<ActiveSubstate: NWConnectionSubstate>: BaseChannel<A
                 let content = buffer.getData(at: buffer.readerIndex, length: buffer.readableBytes)
                 conn.send(
                     content: content,
+                    contentContext: write.contentContext ?? .defaultMessage,
                     completion: .contentProcessed(
                         completionCallback(promise: write.promise, sentBytes: buffer.readableBytes)
                     )
